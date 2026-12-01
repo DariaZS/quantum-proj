@@ -21,7 +21,7 @@ Typical use in a notebook:
 
 Sections
   1. Loading the three datasets (all come out in the same format)
-  2. Preparing and splitting
+  2. Preparing and splitting (random or by patient)
   3. Choosing candidate genes (no hand-picking needed)
   4. The QUBO (relevance, redundancy, size penalty with a safe automatic lambda)
   5. Exact and classical solvers (brute force, k-subsets, simulated annealing)
@@ -158,6 +158,26 @@ def split(adata, seed=DEFAULT_SEED, test_size=0.5, stratify="malignant"):
     strat = adata.obs[stratify] if stratify else None
     tr, te = train_test_split(adata.obs_names, test_size=test_size, random_state=seed, stratify=strat)
     return pd.Index(tr), pd.Index(te)
+
+
+def split_by_patient(adata, test_size=0.2, seed=DEFAULT_SEED, group="tumor", tries=100):
+    """Train / test cell names where test patients are completely NEW:
+    no patient has cells on both sides. About `test_size` of the cells go to test.
+    Retries seeds until both cancer and normal cells appear in train and test."""
+    from sklearn.model_selection import GroupShuffleSplit
+    y = labels(adata)
+    groups = adata.obs[group].astype(str).values
+    for t in range(tries):
+        gss = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed + 1000 * t)
+        tr, te = next(gss.split(np.zeros(len(y)), y, groups))
+        if len(set(y[tr])) == 2 and len(set(y[te])) == 2:
+            return pd.Index(adata.obs_names[tr]), pd.Index(adata.obs_names[te])
+    raise ValueError("could not find a patient split with both classes in train and test")
+
+
+def test_patients(adata, test, group="tumor"):
+    """Sorted list of the patients in the test set."""
+    return sorted(adata[test].obs[group].astype(str).unique())
 
 
 def expr(adata, cells, genes):
@@ -445,6 +465,20 @@ def repeated_splits(adata, panel, n_splits=10, test_size=0.5):
     for seed in range(n_splits):
         tr, te = train_test_split(np.arange(len(y)), test_size=test_size,
                                   random_state=seed, stratify=y)
+        scores.append(_fit_score(X[tr], y[tr], X[te], y[te]))
+    return float(np.mean(scores)), float(np.std(scores))
+
+
+def repeated_patient_splits(adata, panel, n_splits=10, test_size=0.2, group="tumor"):
+    """Mean and std of balanced accuracy when the test cells come from NEW patients,
+    over n_splits different patient splits (seeds 0..n-1)."""
+    y = labels(adata)
+    X = expr(adata, adata.obs_names, panel)
+    pos = {c: i for i, c in enumerate(adata.obs_names)}
+    scores = []
+    for seed in range(n_splits):
+        tr, te = split_by_patient(adata, test_size, seed, group)
+        tr = [pos[c] for c in tr]; te = [pos[c] for c in te]
         scores.append(_fit_score(X[tr], y[tr], X[te], y[te]))
     return float(np.mean(scores)), float(np.std(scores))
 
